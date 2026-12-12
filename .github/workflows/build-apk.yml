@@ -89,7 +89,7 @@ jobs:
                       android:layout_marginTop="4dp"
                       android:text="Model status: Checking..."
                       android:textSize="13sp"
-                      android:textColor="#4B5563" />
+                      android:textColor="#374151" />
 
                   <LinearLayout
                       android:layout_width="match_parent"
@@ -116,10 +116,33 @@ jobs:
                           android:text="Select tokens / .json" />
                   </LinearLayout>
 
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:orientation="horizontal">
+
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnLoadEngine"
+                          style="@style/Widget.Material3.Button.TonalButton"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1"
+                          android:layout_marginEnd="6dp"
+                          android:text="Load Voice Engine" />
+
+                      <com.google.android.material.button.MaterialButton
+                          android:id="@+id/btnResetModel"
+                          style="@style/Widget.Material3.Button.TextButton"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Reset Files" />
+                  </LinearLayout>
+
                   <TextView
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
-                      android:layout_marginTop="16dp"
+                      android:layout_marginTop="14dp"
                       android:text="Hindi Script"
                       android:textStyle="bold"
                       android:textSize="14sp"
@@ -128,7 +151,7 @@ jobs:
                   <EditText
                       android:id="@+id/etScript"
                       android:layout_width="match_parent"
-                      android:layout_height="200dp"
+                      android:layout_height="190dp"
                       android:layout_marginTop="6dp"
                       android:background="#FFFFFF"
                       android:gravity="top|start"
@@ -136,6 +159,7 @@ jobs:
                       android:inputType="textMultiLine|textCapSentences"
                       android:padding="12dp"
                       android:textColor="#111827"
+                      android:textColorHint="#6B7280"
                       android:textSize="15sp" />
 
                   <LinearLayout
@@ -151,6 +175,7 @@ jobs:
                           android:layout_height="wrap_content"
                           android:layout_weight="1"
                           android:checked="true"
+                          android:textColor="#111827"
                           android:text="Auto-clean tags &amp; T20/ODI/NRR" />
 
                       <com.google.android.material.button.MaterialButton
@@ -182,6 +207,7 @@ jobs:
                       android:layout_width="match_parent"
                       android:layout_height="52dp"
                       android:layout_marginTop="14dp"
+                      android:textColor="#FFFFFF"
                       android:text="Generate Audio"
                       android:textSize="16sp" />
 
@@ -219,7 +245,7 @@ jobs:
                       android:layout_marginTop="12dp"
                       android:text="Ready."
                       android:textSize="13sp"
-                      android:textColor="#374151" />
+                      android:textColor="#111827" />
               </LinearLayout>
           </ScrollView>
           EOF
@@ -275,6 +301,7 @@ jobs:
           package com.preet.hinditts
 
           import android.content.ContentValues
+          import android.content.Context
           import android.media.MediaPlayer
           import android.net.Uri
           import android.os.Build
@@ -298,6 +325,7 @@ jobs:
           import kotlinx.coroutines.withContext
           import org.json.JSONObject
           import java.io.File
+          import java.io.RandomAccessFile
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
@@ -318,10 +346,12 @@ jobs:
               private var mediaPlayer: MediaPlayer? = null
               private var lastWavFile: File? = null
 
+              private val prefs by lazy { getSharedPreferences("preet_tts_prefs", Context.MODE_PRIVATE) }
               private val modelDir: File by lazy { File(filesDir, "preet_model").apply { mkdirs() } }
               private val onnxFile: File by lazy { File(modelDir, "preet_hindi.onnx") }
               private val tokensFile: File by lazy { File(modelDir, "tokens.txt") }
               private val espeakDir: File by lazy { File(filesDir, "espeak-ng-data") }
+              private val espeakReadyFlag: File by lazy { File(espeakDir, ".espeak_ready") }
 
               private val pickOnnxLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                   if (uri != null) importOnnx(uri)
@@ -356,6 +386,12 @@ jobs:
                   findViewById<Button>(R.id.btnPickTokens).setOnClickListener {
                       pickTokensLauncher.launch(arrayOf("*/*"))
                   }
+                  findViewById<Button>(R.id.btnLoadEngine).setOnClickListener {
+                      lifecycleScope.launch { loadEngineSafely() }
+                  }
+                  findViewById<Button>(R.id.btnResetModel).setOnClickListener {
+                      resetSavedModels()
+                  }
                   findViewById<Button>(R.id.btnCleanNow).setOnClickListener {
                       etScript.setText(ScriptCleaner.clean(etScript.text.toString()))
                       tvStatus.text = "Script cleaned."
@@ -375,20 +411,49 @@ jobs:
                   btnPlay.setOnClickListener { togglePlay() }
                   btnSaveWav.setOnClickListener { saveWavToMusic() }
 
-                  prepareEspeakAndInit()
+                  prepareEspeakAndCheck()
               }
 
               private fun currentSpeed(): Float = 0.75f + (seekSpeed.progress * 0.01f)
 
-              private fun prepareEspeakAndInit() {
+              private fun resetSavedModels() {
+                  tts?.release()
+                  tts = null
+                  onnxFile.delete()
+                  tokensFile.delete()
+                  prefs.edit().putBoolean("load_in_progress", false).apply()
+                  updateModelStatusLabel()
+                  tvStatus.text = "Cleared saved model files. Select preet_hindi.onnx (from preet_hindi_voxsherpa.zip) and tokens.txt."
+              }
+
+              private fun prepareEspeakAndCheck() {
                   lifecycleScope.launch {
                       tvStatus.text = "Preparing offline espeak-ng data..."
                       withContext(Dispatchers.IO) {
-                          if (!File(espeakDir, "phontab").exists()) {
+                          val complete = espeakReadyFlag.exists() &&
+                              File(espeakDir, "phontab").exists() &&
+                              File(espeakDir, "hi_dict").exists() &&
+                              File(espeakDir, "lang/inc/hi").exists()
+                          if (!complete) {
+                              espeakDir.deleteRecursively()
                               copyAssetFolder("espeak-ng-data", espeakDir)
+                              espeakReadyFlag.writeText("ok")
                           }
                       }
-                      refreshModelStatusAndLoad()
+                      updateModelStatusLabel()
+
+                      // Crash-loop guard: if the previous launch died inside native C++, do NOT auto-load on startup
+                      if (prefs.getBoolean("load_in_progress", false)) {
+                          prefs.edit().putBoolean("load_in_progress", false).apply()
+                          tvStatus.text = "Previous model load crashed natively. Tap 'Reset Files', then pick preet_hindi.onnx from preet_hindi_voxsherpa.zip."
+                          return@launch
+                      }
+
+                      if (onnxFile.exists() && tokensFile.exists()) {
+                          loadEngineSafely()
+                      } else {
+                          tvStatus.text = "Select preet_hindi.onnx (from preet_hindi_voxsherpa.zip) and tokens.txt."
+                      }
                   }
               }
 
@@ -407,6 +472,32 @@ jobs:
                   }
               }
 
+              private fun hasSherpaPiperMetadata(file: File): Pair<Boolean, List<String>> {
+                  if (!file.exists() || file.length() < 1024L) return false to listOf("file_too_small")
+                  val tailLen = minOf(file.length(), 131072L).toInt()
+                  val buf = ByteArray(tailLen)
+                  RandomAccessFile(file, "r").use { raf ->
+                      raf.seek(file.length() - tailLen)
+                      raf.readFully(buf)
+                  }
+                  val tailStr = String(buf, Charsets.ISO_8859_1)
+                  val required = listOf("sample_rate", "comment", "piper", "has_espeak", "voice")
+                  val missing = required.filter { !tailStr.contains(it) }
+                  return missing.isEmpty() to missing
+              }
+
+              private fun updateModelStatusLabel() {
+                  val hasOnnx = onnxFile.exists() && onnxFile.length() > 1_000_000L
+                  val hasTokens = tokensFile.exists() && tokensFile.length() > 100L
+                  val metaNote = if (hasOnnx) {
+                      val (ok, _) = hasSherpaPiperMetadata(onnxFile)
+                      if (ok) "OK (${onnxFile.length() / 1_000_000} MB, Sherpa meta OK)" else "MISSING SHERPA META"
+                  } else {
+                      "Missing"
+                  }
+                  tvModelStatus.text = "ONNX: $metaNote | Tokens: ${if (hasTokens) "OK" else "Missing"}"
+              }
+
               private fun importOnnx(uri: Uri) {
                   lifecycleScope.launch {
                       tvStatus.text = "Copying .onnx model..."
@@ -415,7 +506,17 @@ jobs:
                               onnxFile.outputStream().use { output -> input.copyTo(output) }
                           }
                       }
-                      refreshModelStatusAndLoad()
+                      updateModelStatusLabel()
+                      val (metaOk, missing) = withContext(Dispatchers.IO) { hasSherpaPiperMetadata(onnxFile) }
+                      if (!metaOk) {
+                          tvStatus.text = "WARNING: This .onnx is missing Sherpa-ONNX metadata (${missing.joinToString()}). Please pick preet_hindi.onnx from preet_hindi_voxsherpa.zip!"
+                          return@launch
+                      }
+                      if (tokensFile.exists()) {
+                          loadEngineSafely()
+                      } else {
+                          tvStatus.text = "ONNX metadata verified! Now select tokens.txt (or preet_hindi.onnx.json)."
+                      }
                   }
               }
 
@@ -449,22 +550,28 @@ jobs:
                           }
                       }
                       tvStatus.text = msg
-                      refreshModelStatusAndLoad()
+                      updateModelStatusLabel()
+                      if (onnxFile.exists()) {
+                          loadEngineSafely()
+                      }
                   }
               }
 
-              private suspend fun refreshModelStatusAndLoad() {
-                  val hasOnnx = onnxFile.exists() && onnxFile.length() > 1_000_000L
-                  val hasTokens = tokensFile.exists() && tokensFile.length() > 100L
-                  tvModelStatus.text = "ONNX: ${if (hasOnnx) "OK (${onnxFile.length() / 1_000_000} MB)" else "Missing"} | " +
-                      "Tokens: ${if (hasTokens) "OK" else "Missing"}"
-
-                  if (!hasOnnx || !hasTokens) {
-                      tvStatus.text = "Select preet_hindi.onnx and tokens.txt (or .onnx.json) to activate."
+              private suspend fun loadEngineSafely() {
+                  updateModelStatusLabel()
+                  if (!onnxFile.exists() || !tokensFile.exists()) {
+                      tvStatus.text = "Select both preet_hindi.onnx and tokens.txt first."
+                      return
+                  }
+                  val (metaOk, missing) = withContext(Dispatchers.IO) { hasSherpaPiperMetadata(onnxFile) }
+                  if (!metaOk) {
+                      tvStatus.text = "Blocked load to prevent crash: .onnx is missing Sherpa-ONNX metadata (${missing.joinToString()}). Select preet_hindi.onnx from preet_hindi_voxsherpa.zip."
                       return
                   }
 
                   tvStatus.text = "Loading Preet Hindi Piper engine..."
+                  prefs.edit().putBoolean("load_in_progress", true).commit()
+
                   val result = withContext(Dispatchers.IO) {
                       runCatching {
                           tts?.release()
@@ -475,24 +582,26 @@ jobs:
                                       tokens = tokensFile.absolutePath,
                                       dataDir = espeakDir.absolutePath,
                                   ),
-                                  numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
-                                  debug = false,
+                                  numThreads = 2,
+                                  debug = true,
                                   provider = "cpu",
                               )
                           )
                           tts = OfflineTts(assetManager = null, config = cfg)
                       }
                   }
+
+                  prefs.edit().putBoolean("load_in_progress", false).commit()
                   tvStatus.text = result.fold(
-                      onSuccess = { "Engine ready! (${tts?.sampleRate()} Hz)" },
-                      onFailure = { "Load failed: ${it.message}. Make sure preet_hindi.onnx has Sherpa-ONNX metadata." }
+                      onSuccess = { "Engine ready! (${tts?.sampleRate()} Hz). Tap Generate Audio." },
+                      onFailure = { "Load failed: ${it.message}" }
                   )
               }
 
               private fun generateAudio() {
                   val engine = tts
                   if (engine == null) {
-                      tvStatus.text = "Load preet_hindi.onnx and tokens.txt first."
+                      tvStatus.text = "Tap 'Load Voice Engine' after selecting preet_hindi.onnx and tokens.txt."
                       return
                   }
                   val raw = etScript.text.toString().trim()
